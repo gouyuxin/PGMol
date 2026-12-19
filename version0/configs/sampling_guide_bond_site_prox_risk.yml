@@ -1,0 +1,43 @@
+# =============================================================================
+# 方案 B（对齐 bond_site_prox_61_100 + risk）
+# 口袋 COM 初始化 + VoteNet 软空腔引导；无 |site−COM| 门控；按几何风险调 w
+# 入口：scripts/run_sample_guide_bond_site_prox_risk.py
+# 后端：scripts/sample_flow_VP_guide_bond_site_prox.py
+# =============================================================================
+#
+#   python scripts/run_sample_guide_bond_site_prox_risk.py \
+#     --config configs/sampling_guide_bond_site_prox_risk.yml \
+#     --main_ckpt <bond7 口袋 COM 主模型 ckpt> \
+#     --site_ckpt /home/gouyuxin/PAFlow_bond4/logs_paflow/training_site_votenet_2026_09_01__12_04_08_site_votenet/checkpoints/20000.pt \
+#     --esp_dir /home/gouyuxin/DMDiff/data/crossdocked/esp_grids_pocket10 \
+#     --center_grad_schedule tier3 \
+#     --center_grad_w_high 350 --center_grad_w_mid 150 --center_grad_w_min 0 \
+#     --pos_grad_w 350 --start 0 --end 99 \
+#     --result_path ./results/bond7_site_prox_risk_tier3
+#
+# schedule:
+#   binary：risk ON → w_max；OFF → w_min
+#   tier3 ：T3(平且挤，如 61) → w_high；T2(偏心) → w_mid；其余 → w_min
+# =============================================================================
+
+model:
+  checkpoint: /home/gouyuxin/PAFlow_bond9/logs_paflow/training_guide_2026_09_14__21_10_35_guide_bond3C/checkpoints/192400.pt
+  site_checkpoint: /home/gouyuxin/PAFlow_bond4/logs_paflow/training_site_votenet_2026_09_01__12_04_08_site_votenet/checkpoints/20000.pt
+  atom_predictor_ckpt: /home/gouyuxin/PAFlow/checkpoints/1/88.pt
+
+sample:
+  seed: 2021
+  num_samples: 100
+  num_steps: 50
+  pos_only: False
+  center_pos_mode: protein
+  sample_num_atoms: predict # predict prior
+  num_atoms_std: 0.01
+  site_mode: single
+  site_top_k: 3
+  site_pick: best
+  cavity_mode: soft
+  cavity_side_min_offset: 1.0
+  cavity_side_max_offset: 4.0
+  site_gap_tau: 2.2
+  center_grad_w: 100.0

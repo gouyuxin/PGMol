@@ -1,0 +1,94 @@
+# =============================================================================
+# Apo2Mol 第一阶段：SiteVoteNetESP（holo 口袋 + Apo2Mol ESP）
+# -----------------------------------------------------------------------------
+#   cd /home/gouyuxin/PAFlow_bond10_12
+#   bash ./apo2mol_settings/scripts/train_site_votenet_holo.sh
+# 或：
+#   python scripts/train_site_votenet_ddp.py \
+#     --config apo2mol_settings/configs/training_site_votenet_holo.yml \
+#     --tag apo2mol_site_votenet
+# =============================================================================
+
+data:
+  name: apo2mol_pl
+  path: /home/gouyuxin/Apo2Mol/apo2mol_dataset/data_folder
+  index: /home/gouyuxin/Apo2Mol/apo2mol_dataset/apo2mol_version/selected_index_apo_druglike.pkl
+  processed_path: /home/gouyuxin/PAFlow_bond10_12/apo2mol_settings/data/apo2mol_paflow_v1.lmdb
+  split: /home/gouyuxin/PAFlow_bond10_12/apo2mol_settings/data/split_druglike_paflow.pt
+  pocket_mode: holo
+  use_valid_as_test: true
+  version: paflow_v1
+  num_workers: 8
+  transform:
+    ligand_atom_mode: add_aromatic
+    random_rot: False
+  esp_dir: /home/gouyuxin/Apo2Mol/esp_grids_apo2mol
+
+model:
+  hidden_dim: 128
+  n_heads: 16
+  num_r_gaussian: 20
+  knn: 48
+  act_fn: relu
+  norm: True
+  r_max: 10.
+  node_indicator: True
+  ew_net_type: r
+
+  pocket_encoder_layers: 2
+  pocket_encoder_knn: 32
+  use_residue_sag_pool: true
+  residue_sag_ratio: 0.5
+  residue_knn_k: -1
+
+  residue_vote_factor: 1
+  residue_vote_num_types: 4
+  residue_vote_cutoff: 4.0
+  residue_vote_offset_clamp: 12.0
+  vote_conf_temperature: 1.0
+
+  loss_residue_vote_weight: 0.0
+  loss_residue_vote_type_weight: 0.0
+  loss_residue_vote_conf_weight: 0.0
+  loss_site_center_weight: 1.0
+
+  site_top_k: 3
+  site_nms_radius: 3.5
+  site_meanshift_iters: 2
+  site_meanshift_bandwidth: 2.0
+  site_gt_project_cavity: true
+
+  use_cavity_side_select: true
+  cavity_side_offset: 2.0
+  cavity_probe_offset: 2.5
+  cavity_plane_radius: 5.0
+  cavity_n_radial: 8
+  cavity_n_angular: 16
+  cavity_crowding_cutoff: 4.0
+  cavity_crowd_tie_eps: 0.25
+  use_esp_cavity_tiebreak: true
+
+  use_esp_residue_feat: true
+  esp_feat_dim: 16
+
+train:
+  seed: 2021
+  batch_size: 8
+  num_workers: 0
+  max_iters: 200000
+  val_freq: 200
+  save_freq: 5000
+  train_report_iter: 50
+  pos_noise_std: 0.1
+  max_grad_norm: 8.0
+  optimizer:
+    type: adam
+    lr: 5.e-4
+    weight_decay: 0
+    beta1: 0.95
+    beta2: 0.999
+  scheduler:
+    type: plateau
+    factor: 0.95
+    patience: 15
+    min_lr: 1.e-6

@@ -1,0 +1,2 @@
+crossdocked_ligand_fps,crossdocked_pdb_ids,kept,note,rejected,thr_max_apo_resolution,thr_max_backbone_rmsd,thr_max_ligand_mw,thr_max_ligand_tanimoto,thr_min_seq_coverage,thr_min_seq_identity,thr_min_tm_score,thr_require_metrics,total
+0,19174,2,Thresholds are reconstructed defaults; MTMGen did not publish exact cutoffs. Tune CLI flags to match your desired protocol.,0,3.0,15.0,1000.0,0.5,0.8,0.8,0.5,False,2

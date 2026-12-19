@@ -1,0 +1,106 @@
+# =============================================================================
+# SiteVoteNetESP + 配体原子数联合预测（独立新配置，不改原 training_site_votenet.yml）
+# -----------------------------------------------------------------------------
+# 阶段 A：冻住 backbone，只训 atom-num head
+#   python scripts/train_site_votenet_atomnum.py \
+#     --config configs/training_site_votenet_atomnum.yml \
+#     --pretrained /home/gouyuxin/PAFlow_bond4/logs_paflow/training_site_votenet_2026_09_01__12_04_08_site_votenet/checkpoints/20000.pt \
+#     --freeze_backbone
+#
+# 阶段 B：小学习率端到端微调（去掉 --freeze_backbone，可 --resume 阶段 A 的 ckpt）
+#   python scripts/train_site_votenet_atomnum.py \
+#     --config configs/training_site_votenet_atomnum.yml \
+#     --resume .../checkpoints/best.pt
+#
+# 验证：
+#   python scripts/validate_site_votenet_atomnum.py \
+#     --config configs/training_site_votenet_atomnum.yml \
+#     --ckpt .../checkpoints/best.pt
+# =============================================================================
+
+data:
+  name: pl
+  path: /home/gouyuxin/DMDiff/data/crossdocked/crossdocked_v1.1_rmsd1.0_pocket10_bond
+  split: /home/gouyuxin/DMDiff/data/crossdocked/crossdocked_pocket10_pose_split_bond.pt
+  transform:
+    ligand_atom_mode: add_aromatic
+    random_rot: False
+  esp_dir: /home/gouyuxin/DMDiff/data/crossdocked/esp_grids_pocket10
+
+model:
+  hidden_dim: 128
+  n_heads: 16
+  num_r_gaussian: 20
+  knn: 48
+  act_fn: relu
+  norm: True
+  r_max: 10.
+  node_indicator: True
+  ew_net_type: r
+
+  pocket_encoder_layers: 2
+  pocket_encoder_knn: 32
+  use_residue_sag_pool: true
+  residue_sag_ratio: 0.5
+  residue_knn_k: -1
+
+  residue_vote_factor: 1
+  residue_vote_num_types: 4
+  residue_vote_cutoff: 4.0
+  residue_vote_offset_clamp: 12.0
+  vote_conf_temperature: 1.0
+
+  # 与原 VoteNet 成功配置对齐：位点 MSE 为主
+  loss_residue_vote_weight: 0.0
+  loss_residue_vote_type_weight: 0.0
+  loss_residue_vote_conf_weight: 0.0
+  loss_site_center_weight: 1.0
+
+  # --- 新增：原子数头 ---
+  atom_num_min: 3.0
+  atom_num_max: 106.0
+  atom_num_dropout: 0.1
+  loss_atom_num_weight: 0.3
+
+  site_top_k: 3
+  site_nms_radius: 3.5
+  site_meanshift_iters: 2
+  site_meanshift_bandwidth: 2.0
+  site_gt_project_cavity: true
+
+  use_cavity_side_select: true
+  cavity_side_offset: 2.0
+  cavity_probe_offset: 2.5
+  cavity_plane_radius: 5.0
+  cavity_n_radial: 8
+  cavity_n_angular: 16
+  cavity_crowding_cutoff: 4.0
+  cavity_crowd_tie_eps: 0.25
+  use_esp_cavity_tiebreak: true
+
+  use_esp_residue_feat: true
+  esp_feat_dim: 16
+
+train:
+  seed: 2021
+  batch_size: 8
+  num_workers: 0
+  max_iters: 50000
+  val_freq: 200
+  save_freq: 5000
+  train_report_iter: 50
+  pos_noise_std: 0.1
+  max_grad_norm: 8.0
+  # 选优指标：atom_num_mae（也可改 site_rmse）
+  best_metric: atom_num_mae
+  optimizer:
+    type: adam
+    lr: 5.e-4          # freeze_backbone 时用；端到端微调建议 1.e-4
+    weight_decay: 0
+    beta1: 0.95
+    beta2: 0.999
+  scheduler:
+    type: plateau
+    factor: 0.95
+    patience: 15
+    min_lr: 1.e-6

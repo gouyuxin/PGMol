@@ -1,0 +1,445 @@
+"""
+在 sample_flow_VP_guide_bond.py 基础上：重建失败或 SMILES 含 '.'（多片段）则继续采样，
+直至连通分子（SMILES 不含 '.'）数达到 num_samples。
+失败次数超过 num_samples * max_fail_multiplier（默认 2）则停止该 pocket 的采样；
+若仍不足 num_samples，用 mol=None 补齐。
+"""
+import argparse
+import os
+import shutil
+import time
+import sys
+import pickle
+
+import numpy as np
+import torch
+from torch_geometric.data import Batch
+from torch_geometric.transforms import Compose
+from torch_scatter import scatter_sum
+from tqdm.auto import tqdm
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import utils.misc as misc
+import utils.transforms as trans
+from datasets import get_dataset
+from sample_atom_num import predict_atom_num
+from datasets.pl_data import FOLLOW_BATCH
+from models.molopt_score_model_guide_bond import ScorePosNet3D_guided_flow
+from utils.evaluation import atom_num
+from utils import data as utils_data
+from utils.sample_utils import (
+    unbatch_data,
+    decode_data_discrete_ligand,
+    reconstruct_from_generated_with_edges,
+    MolReconsError,
+)
+from models.common import add_batch_global_protein_residue_id
+from rdkit import Chem
+
+
+def unbatch_v_traj(ligand_v_traj, n_data, ligand_cum_atoms):
+    all_step_v = [[] for _ in range(n_data)]
+    for v in ligand_v_traj:
+        v_array = v.cpu().numpy()
+        for k in range(n_data):
+            all_step_v[k].append(v_array[ligand_cum_atoms[k]:ligand_cum_atoms[k + 1]])
+    all_step_v = [np.stack(step_v) for step_v in all_step_v]
+    return all_step_v
+
+
+def pad_mols_to_num_samples(mols, num_samples):
+    mols = list(mols)
+    while len(mols) < num_samples:
+        mols.append(None)
+    return mols[:num_samples]
+
+
+def reconstruct_mol_from_output(output_mol, verbose=True, require_connected=True):
+    """重建分子；重建成功且（可选）SMILES 不含 '.' 时返回 mol。"""
+    mol_info = decode_data_discrete_ligand(
+        pred_info=output_mol['pred'],
+        edge_index=output_mol['edge_index'],
+        include_bond=True,
+        ligand_atom_mode='add_aromatic',
+        num_bond_classes=len(utils_data.BOND_TYPES),
+    )
+    try:
+        mol = reconstruct_from_generated_with_edges(mol_info, add_edge='predicted')
+        smiles = Chem.MolToSmiles(mol)
+        if require_connected and '.' in smiles:
+            if verbose:
+                print(f'[fragment] {smiles}')
+            return None
+        if verbose:
+            print(smiles)
+        return mol
+    except MolReconsError:
+        return None
+
+
+def _append_vp_sample_preds(
+    k, ligand_cum_atoms, ligand_pos_array, ligand_v_array,
+    ligand_pos_traj, ligand_v_traj, ligand_v0_traj, ligand_vt_traj, exp_atom_traj,
+    exp_last, all_pred_lists,
+):
+    (
+        all_pred_pos, all_pred_v, all_pred_exp,
+        all_pred_pos_traj, all_pred_v_traj, all_pred_exp_traj,
+        all_pred_v0_traj, all_pred_vt_traj, all_pred_exp_atom_traj,
+    ) = all_pred_lists
+
+    sl = slice(ligand_cum_atoms[k], ligand_cum_atoms[k + 1])
+    all_pred_pos.append(ligand_pos_array[sl])
+
+    step_pos = []
+    for p in ligand_pos_traj:
+        p_array = p.cpu().numpy().astype(np.float64)
+        step_pos.append(p_array[sl])
+    all_pred_pos_traj.append(np.stack(step_pos))
+
+    all_pred_v.append(ligand_v_array[sl])
+
+    def _one_sample_v_traj(v_traj):
+        steps = []
+        for v in v_traj:
+            steps.append(v.cpu().numpy()[sl])
+        return np.stack(steps)
+
+    all_pred_v_traj.append(_one_sample_v_traj(ligand_v_traj))
+    all_pred_v0_traj.append(_one_sample_v_traj(ligand_v0_traj))
+    all_pred_vt_traj.append(_one_sample_v_traj(ligand_vt_traj))
+    if len(exp_atom_traj) > 0:
+        all_pred_exp_atom_traj.append(_one_sample_v_traj(exp_atom_traj))
+
+    if exp_last is not None:
+        all_pred_exp.append(
+            exp_last[sl] if exp_last.shape[0] == ligand_cum_atoms[-1] else exp_last
+        )
+
+
+def _prepare_batch_ligand(
+    sample_num_atoms, n_data, device, data, batch, current_i,
+    pocket_info=None, atom_predictor_ckpt=None, atom_num_std=None,
+):
+    if sample_num_atoms == 'prior':
+        pocket_size = atom_num.get_space_size(data.protein_pos.detach().cpu().numpy())
+        ligand_num_atoms = [
+            atom_num.sample_atom_num(pocket_size).astype(int) for _ in range(n_data)
+        ]
+        batch_ligand = torch.repeat_interleave(
+            torch.arange(n_data), torch.tensor(ligand_num_atoms)
+        ).to(device)
+    elif sample_num_atoms == 'range':
+        ligand_num_atoms = list(range(current_i + 1, current_i + n_data + 1))
+        batch_ligand = torch.repeat_interleave(
+            torch.arange(n_data), torch.tensor(ligand_num_atoms)
+        ).to(device)
+    elif sample_num_atoms == 'ref':
+        batch_ligand = batch.ligand_element_batch
+        ligand_num_atoms = scatter_sum(
+            torch.ones_like(batch_ligand), batch_ligand, dim=0
+        ).tolist()
+    elif sample_num_atoms == 'predict':
+        ligand_num_atoms = predict_atom_num(
+            pocket_info, device, atom_predictor_ckpt, n_data, atom_num_std
+        )
+        batch_ligand = torch.repeat_interleave(
+            torch.arange(n_data), torch.tensor(ligand_num_atoms)
+        ).to(device)
+    else:
+        raise ValueError(f'Unsupported sample_num_atoms: {sample_num_atoms}')
+    return batch_ligand, ligand_num_atoms
+
+
+def sample_diffusion_ligand_plus(
+    model, data, num_samples, batch_size=16, device='cuda:0',
+    num_steps=None, pos_only=False, center_pos_mode='protein',
+    sample_num_atoms='prior', noise=False, pocket_info=None,
+    atom_predictor_ckpt=None, atom_num_std=None,
+    pos_grad_w=1.0, v_grad_w=0.0, max_fail_multiplier=2.0,
+    require_connected=True, verbose_recon=True,
+):
+    max_failures = int(num_samples * max_fail_multiplier)
+
+    all_pred_pos, all_pred_v, all_pred_exp = [], [], []
+    all_pred_pos_traj, all_pred_v_traj, all_pred_exp_traj, all_pred_exp_atom_traj = [], [], [], []
+    all_pred_v0_traj, all_pred_vt_traj = [], []
+    all_gen_mols = []
+    time_list = []
+    n_fail = 0
+    n_success = 0
+    current_i = 0
+    batch_idx = 0
+
+    pbar = tqdm(total=num_samples, desc='complete mol')
+    while n_success < num_samples and n_fail <= max_failures:
+        n_data = batch_size
+        batch = Batch.from_data_list(
+            [data.clone() for _ in range(n_data)], follow_batch=FOLLOW_BATCH
+        ).to(device)
+        add_batch_global_protein_residue_id(batch)
+
+        t1 = time.time()
+        with torch.no_grad():
+            batch_protein = batch.protein_element_batch
+            batch_ligand, ligand_num_atoms = _prepare_batch_ligand(
+                sample_num_atoms, n_data, device, data, batch, current_i,
+                pocket_info=pocket_info,
+                atom_predictor_ckpt=atom_predictor_ckpt,
+                atom_num_std=atom_num_std,
+            )
+
+            r = model.sample_guided_flow_VP(
+                protein_pos=batch.protein_pos,
+                protein_v=batch.protein_atom_feature.float(),
+                batch_protein=batch_protein,
+                batch_ligand=batch_ligand,
+                ligand_num_atoms=ligand_num_atoms,
+                num_steps=num_steps,
+                pos_only=pos_only,
+                center_pos_mode=center_pos_mode,
+                noise=noise,
+                pos_grad_w=pos_grad_w,
+                v_grad_w=v_grad_w,
+            )
+
+            results = {
+                key: [v.cpu() for v in value if v is not None]
+                for key, value in r.items()
+            }
+            outputs_list = unbatch_data(results, n_data, include_bond=True)
+
+            ligand_pos_traj, ligand_v_traj = r['pos_traj'], r['v_traj']
+            ligand_v0_traj, ligand_vt_traj = r['v0_traj'], r['vt_traj']
+            exp_traj = r['exp_traj']
+            exp_atom_traj = r['exp_atom_traj']
+            ligand_num_atoms = r['ligand_num_atoms'].tolist()
+            ligand_cum_atoms = np.cumsum([0] + ligand_num_atoms)
+
+            exp_last = exp_traj[-1].cpu().numpy() if len(exp_traj) > 0 else None
+            if len(exp_traj) > 0:
+                all_pred_exp_traj += exp_traj
+
+            ligand_pos_array = r['pos'].cpu().numpy().astype(np.float64)
+            ligand_v_array = r['v'].cpu().numpy()
+
+            pred_lists = (
+                all_pred_pos, all_pred_v, all_pred_exp,
+                all_pred_pos_traj, all_pred_v_traj, all_pred_exp_traj,
+                all_pred_v0_traj, all_pred_vt_traj, all_pred_exp_atom_traj,
+            )
+
+            for k, output_mol in enumerate(outputs_list):
+                if n_success >= num_samples or n_fail > max_failures:
+                    break
+                mol = reconstruct_mol_from_output(
+                    output_mol,
+                    verbose=verbose_recon,
+                    require_connected=require_connected,
+                )
+                if mol is not None:
+                    _append_vp_sample_preds(
+                        k, ligand_cum_atoms, ligand_pos_array, ligand_v_array,
+                        ligand_pos_traj, ligand_v_traj, ligand_v0_traj, ligand_vt_traj,
+                        exp_atom_traj, exp_last, pred_lists,
+                    )
+                    all_gen_mols.append(mol)
+                    n_success += 1
+                    pbar.update(1)
+                else:
+                    n_fail += 1
+
+        t2 = time.time()
+        time_list.append(t2 - t1)
+        current_i += n_data
+        batch_idx += 1
+
+    pbar.close()
+
+    all_gen_mols = pad_mols_to_num_samples(all_gen_mols, num_samples)
+    n_padded = num_samples - n_success
+
+    if len(all_pred_exp) > 0:
+        all_pred_exp = np.array(all_pred_exp, dtype=object)
+    else:
+        all_pred_exp = np.array([], dtype=object)
+    if len(all_pred_exp_traj) > 0:
+        all_pred_exp_traj = torch.stack(all_pred_exp_traj, dim=0).numpy()
+    else:
+        all_pred_exp_traj = np.array([], dtype=object)
+
+    sampling_stats = {
+        'n_success': n_success,
+        'n_fail': n_fail,
+        'max_failures': max_failures,
+        'n_padded_none': n_padded,
+        'stopped_by_fail_limit': n_fail > max_failures,
+        'num_batches': batch_idx,
+    }
+
+    return (
+        all_pred_pos, all_pred_v, all_pred_exp, all_pred_pos_traj, all_pred_v_traj,
+        all_pred_exp_traj, all_pred_v0_traj, all_pred_vt_traj, all_pred_exp_atom_traj,
+        time_list, all_gen_mols, sampling_stats,
+    )
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='持续采样直至连通分子数达到 num_samples')
+    parser.add_argument('--config', type=str, default='./configs/sampling_guide.yml')
+    parser.add_argument('-i', '--data_id', type=int, default=0)
+    parser.add_argument('--device', type=str, default='cuda:0')
+    parser.add_argument('--batch_size', type=int, default=5)
+    parser.add_argument('--noise', action='store_true')
+    parser.add_argument('--v_grad_w', type=float, default=0.0)
+    parser.add_argument('--pos_grad_w', type=float, default=350.0)
+    parser.add_argument('--result_path', type=str, default='./results/bond')
+    parser.add_argument('--start', type=int, default=0, help='start pdb index')
+    parser.add_argument('--end', type=int, default=99, help='end pdb index')
+    parser.add_argument(
+        '--max_fail_multiplier',
+        type=float,
+        default=2.0,
+        help='重建失败次数上限 = num_samples * 该倍数，超过则停止继续采样',
+    )
+    parser.add_argument(
+        '--allow_fragment',
+        action='store_true',
+        help='允许 SMILES 含 . 的多片段分子计入成功数（默认仅统计单连通分子）',
+    )
+    parser.add_argument('--no_save_sdf', action='store_true', default=False, help='不写出 SDF 文件')
+    args = parser.parse_args()
+
+    config = misc.load_config(args.config)
+    misc.seed_all(config.sample.seed)
+
+    num_samples = config.sample.num_samples
+    result_path = args.result_path or (
+        config.model.checkpoint[:-3] + f'_{num_samples}_plus'
+    )
+    os.makedirs(result_path, exist_ok=True)
+    shutil.copyfile(args.config, os.path.join(result_path, 'sample.yml'))
+    shutil.copytree('./models', os.path.join(result_path, 'models'), dirs_exist_ok=True)
+    shutil.copytree('./scripts', os.path.join(result_path, 'scripts'), dirs_exist_ok=True)
+    shutil.copytree('./utils', os.path.join(result_path, 'utils'), dirs_exist_ok=True)
+    logger = misc.get_logger('sampling_plus', log_dir=result_path)
+    logger.info(config)
+
+    ckpt = torch.load(config.model.checkpoint, map_location=args.device)
+    logger.info(f'Training Config: {ckpt["config"]}')
+    logger.info(f'args: {args}')
+
+    protein_featurizer = trans.FeaturizeProteinAtom()
+    ligand_atom_mode = ckpt['config'].data.transform.ligand_atom_mode
+    ligand_featurizer = trans.FeaturizeLigandAtom(ligand_atom_mode)
+    bond_featurizer = trans.FeaturizeLigandBond()
+    transform = Compose([
+        protein_featurizer,
+        ligand_featurizer,
+        bond_featurizer,
+    ])
+
+    _, subsets = get_dataset(config=ckpt['config'].data, transform=transform)
+    test_set = subsets['test']
+    logger.info(f'Successfully load the dataset (size: {len(test_set)})!')
+
+    new_state_dict = {k.replace('module.', ''): v for k, v in ckpt['model'].items()}
+    model = ScorePosNet3D_guided_flow(
+        ckpt['config'].model,
+        protein_atom_feature_dim=protein_featurizer.feature_dim,
+        ligand_atom_feature_dim=ligand_featurizer.feature_dim,
+        ligand_edge_feature_dim=bond_featurizer.feature_dim,
+    ).to(args.device)
+    model.load_state_dict(new_state_dict)
+    logger.info(f'Successfully load the model! {config.model.checkpoint}')
+
+    logger.info(
+        f'**************Start sampling (plus) from PDB {args.start} to {args.end}, '
+        f'target={num_samples}, max_fail={int(num_samples * args.max_fail_multiplier)}**************'
+    )
+
+    for i in range(args.start, args.end + 1):
+        data = test_set[i]
+        pocket_info = None
+        if config.sample.sample_num_atoms == 'predict':
+            dataset_path = './data/atom_num_dataset.pkl'
+            with open(dataset_path, 'rb') as f:
+                atom_num_dataset = pickle.load(f)
+            test_set_info = atom_num_dataset['test']
+            key = data['ligand_filename'][0:-4]
+            if key not in test_set_info:
+                logger.warning(f"Key '{key}' not found in test_set_info, skip PDB index {i}.")
+                continue
+            item = test_set_info[key]
+            pocket_info = torch.tensor([
+                item['pocket_atom_num'], item['volume'], item['area'], item['pocket_size']
+            ]).float().to(args.device).unsqueeze(0)
+
+        (
+            pred_pos, pred_v, pred_exp, pred_pos_traj, pred_v_traj, pred_exp_traj,
+            pred_v0_traj, pred_vt_traj, pred_exp_atom_traj, time_list, gen_mols,
+            sampling_stats,
+        ) = sample_diffusion_ligand_plus(
+            model, data, num_samples,
+            batch_size=args.batch_size, device=args.device,
+            num_steps=config.sample.num_steps,
+            pos_only=config.sample.pos_only,
+            center_pos_mode=config.sample.center_pos_mode,
+            sample_num_atoms=config.sample.sample_num_atoms,
+            noise=args.noise,
+            pocket_info=pocket_info,
+            atom_predictor_ckpt=config.model.atom_predictor_ckpt
+            if config.sample.sample_num_atoms == 'predict' else None,
+            atom_num_std=config.sample.num_atoms_std
+            if config.sample.sample_num_atoms == 'predict' else None,
+            pos_grad_w=args.pos_grad_w,
+            v_grad_w=args.v_grad_w,
+            max_fail_multiplier=args.max_fail_multiplier,
+            require_connected=not args.allow_fragment,
+        )
+
+        result = {
+            'data': data,
+            'pred_ligand_pos': pred_pos,
+            'pred_ligand_v': pred_v,
+            'pred_exp': pred_exp,
+            'pred_ligand_pos_traj': pred_pos_traj,
+            'pred_ligand_v_traj': pred_v_traj,
+            'pred_exp_traj': pred_exp_traj,
+            'pred_exp_atom_traj': pred_exp_atom_traj,
+            'time': time_list,
+            'gen_mols': gen_mols,
+            'mols': gen_mols,
+            'sampling_stats': sampling_stats,
+        }
+        logger.info(
+            f'PDB index {i}: complete mol={sampling_stats["n_success"]}/{num_samples}, '
+            f'fail={sampling_stats["n_fail"]}, padded_none={sampling_stats["n_padded_none"]}, '
+            f'stopped_by_fail_limit={sampling_stats["stopped_by_fail_limit"]}'
+        )
+        torch.save(result, os.path.join(result_path, f'result_{i}.pt'))
+
+        if not args.no_save_sdf:
+            sdf_dir = os.path.join(result_path, f'sdf_{i}')
+            if os.path.exists(sdf_dir):
+                shutil.rmtree(sdf_dir)
+            os.makedirs(sdf_dir, exist_ok=True)
+            shutil.copyfile(args.config, os.path.join(sdf_dir, 'sample.yml'))
+            n_sdf_saved = 0
+            for idx, mol in enumerate(gen_mols):
+                if mol is None:
+                    continue
+                smiles = Chem.MolToSmiles(mol)
+                mol.SetProp('_Name', f'sample_{idx:03d}')
+                mol.SetProp('SMILES', smiles)
+                mol.SetProp('sample_idx', str(idx))
+                w = Chem.SDWriter(os.path.join(sdf_dir, f'{idx:03d}.sdf'))
+                w.write(mol)
+                w.close()
+                n_sdf_saved += 1
+            logger.info(
+                f'PDB index {i}: SDF saved {n_sdf_saved}/{len(gen_mols)} under {sdf_dir}'
+            )
+
+    logger.info(f'All results (.pt) are under {result_path}')

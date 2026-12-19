@@ -1,0 +1,162 @@
+# =============================================================================
+# Apo2Mol holo 训练（设置 1 / 2 共用），模型为 guide_bond（已关残基超图/历史探针）
+# 数据 / ProLIF / Vina sidecar 复用 PAFlow_bond10_10 已生成的 LMDB。
+#
+#   conda activate paflow
+#   cd /home/gouyuxin/PAFlow_bond10_12
+#   bash ./apo2mol_settings/scripts/train_holo.sh
+# =============================================================================
+
+data:
+  name: apo2mol_pl
+  path: /home/gouyuxin/Apo2Mol/apo2mol_dataset/data_folder
+  index: /home/gouyuxin/Apo2Mol/apo2mol_dataset/apo2mol_version/selected_index_apo_druglike.pkl
+  processed_path: /home/gouyuxin/PAFlow_bond10_10/apo2mol_settings/data/apo2mol_paflow_v1.lmdb
+  split: /home/gouyuxin/PAFlow_bond10_10/apo2mol_settings/data/split_druglike_paflow.pt
+  interaction_lmdb: /home/gouyuxin/PAFlow_bond10_10/apo2mol_settings/data/apo2mol_paflow_v1_prolif_interactions_holo.lmdb
+  affinity_lmdb: /home/gouyuxin/PAFlow_bond10_10/apo2mol_settings/data/apo2mol_paflow_v1_vina_affinity_holo.lmdb
+  skip_missing_affinity: true
+  pocket_mode: holo
+  use_valid_as_test: true
+  version: paflow_v1
+  num_workers: 8
+  transform:
+    ligand_atom_mode: add_aromatic
+    random_rot: False
+
+model:
+  interaction:
+    enabled: true
+    mode: predict
+    writeback: false
+    use_pair_probe: true
+    pair_probe_heads: 4
+    interaction_types: []
+    loss_interaction_weight: 10.0
+    cutoff: 6.0
+    top_k: 5
+    rbf_dim: 16
+    dropout: 0.0
+  pair_writeback: true
+
+  model_mean_type: C0
+  beta_schedule: sigmoid
+  beta_start: 1.e-7
+  beta_end: 2.e-3
+  v_beta_schedule: cosine
+  v_beta_s: 0.01
+  num_diffusion_timesteps: 1000
+  loss_v_weight: 100.
+  sample_time_method: symmetric
+
+  time_emb_dim: 0
+  time_emb_mode: simple
+  center_pos_mode: protein
+
+  bond_diffusion: True
+  bond_net_type: lin
+  bond_len_loss: True
+  bond_len_weight: 1.0
+  bond_angle_loss: False
+  bond_angle_weight: 0.5
+  count_pred_type: boundary
+  count_factor: 1
+  h_node_in_bond_net: True
+
+  node_indicator: True
+  model_type: uni_o2
+  num_blocks: 1
+  num_layers: 3
+  hidden_dim: 128
+  n_heads: 16
+  edge_feat_dim: 4
+  num_r_gaussian: 20
+  knn: 48
+  act_fn: relu
+  norm: True
+  cutoff_mode: knn
+  r_max: 10.
+  x2h_out_fc: False
+
+  use_interaction_mp: true
+  use_pair_graph: true
+  use_atom_graph: true
+  use_atom_hypergraph: false
+  use_res_graph: false
+  use_res_hypergraph: false
+  interaction_stage_mode: serial
+  interaction_stage_mix_gate: false
+  interaction_readout: attn
+  interaction_readout_share: true
+  interaction_readout_protein_scale: 0.25
+  pair_update_protein: true
+
+  interaction_cutoff: 6.0
+  interaction_res_cutoff: 6.0
+  interaction_top_k: 5
+  interaction_rbf_dim: 16
+  interaction_num_angle_bin: 8
+  interaction_pp_num_layers: 2
+  interaction_hg_num_layers: 2
+  interaction_pp_backbone: gat
+  interaction_pp_include_pocket: true
+  drop_rate: 0.1
+  edge_h_dim: 32
+  residue_sag_ratio: 0.5
+  residue_knn_k: -1
+  residue_writeback: broadcast
+  condition_pool: mean
+
+  use_pair_probe: true
+  pair_probe_heads: 4
+
+  diff:
+    num_timesteps: 1000
+    time_dim: 0
+    categorical_space: discrete
+    diff_pos:
+      beta_schedule: advance
+      scale_start: 0.9999
+      scale_end: 0.0001
+      width: 3
+    diff_atom:
+      init_prob: tomask
+      beta_schedule: advance
+      scale_start: 0.9999
+      scale_end: 0.0001
+      width: 3
+    diff_bond:
+      init_prob: absorb
+      beta_schedule: segment
+      time_segment: [600, 400]
+      segment_diff:
+        - scale_start: 0.9999
+          scale_end: 0.001
+          width: 3
+        - scale_start: 0.001
+          scale_end: 0.0001
+          width: 2
+
+train:
+  seed: 2021
+  batch_size: 4
+  num_workers: 0
+  n_acc_batch: 1
+  max_iters: 10000000
+  val_freq: 100
+  save_freq: 10000
+  pos_noise_std: 0.1
+  max_grad_norm: 8.0
+  interaction_enable_iter: 0
+  interaction_lr_scale: 1.0
+  optimizer:
+    type: adam
+    lr: 1.e-3
+    weight_decay: 0
+    beta1: 0.95
+    beta2: 0.999
+  scheduler:
+    type: plateau
+    factor: 0.95
+    patience: 15
+    min_lr: 1.e-6

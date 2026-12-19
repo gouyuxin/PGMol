@@ -1,0 +1,23 @@
+# ModePAFlow：Apo2Mol 官方 test，每口袋 20 分子（holo / apo 由启动脚本切 pocket_mode）
+
+model:
+  checkpoint: /home/gouyuxin/PAFlow_bond10_12/logs_paflow/training_holo_guide_bond_2026_11_25__20_58_09_apo2mol_holo_guide_bond/checkpoints/183400.pt
+  site_checkpoint: /home/gouyuxin/PAFlow_bond4/logs_paflow/training_site_votenet_2026_11_22__17_50_34_apo2mol_site_votenet/checkpoints/best.pt
+  atom_predictor_ckpt: /home/gouyuxin/PAFlow/checkpoints/1/88.pt
+
+sample:
+  seed: 2021
+  num_samples: 20
+  num_steps: 50
+  pos_only: False
+  center_pos_mode: protein
+  sample_num_atoms: ref
+  num_atoms_std: 0.01
+  site_mode: single
+  site_top_k: 3
+  site_pick: best
+  cavity_mode: soft
+  cavity_side_min_offset: 1.0
+  cavity_side_max_offset: 4.0
+  site_gap_tau: 2.2
+  center_grad_w: 100.0

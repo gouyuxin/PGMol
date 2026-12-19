@@ -1,0 +1,174 @@
+# =============================================================================
+# guide_bond + ProLIF predict-interactions
+# -----------------------------------------------------------------------------
+# 层内：Node → Bond → PCIM+pair-probe → Pos
+# 最后一层 h_pair → InteractionLogitsHead → 稀疏 BCE（仅选中 pair）
+#
+# writeback / pair_writeback：
+#   true  — 旁路 Δh 写回原子特征（默认写回）
+#   false — 只预测 logits，不改原子 h
+#
+#   python scripts/train_vpflow_guide_ba_ddp.py \
+#     --config configs/training_guide_bond.yml \
+#     --model_variant guide_bond
+#
+#   python scripts/sample_flow_VP_guide_bond_lj_safe.py \
+#     --config configs/training_guide_bond.yml \
+#     --model_variant guide_bond
+# =============================================================================
+
+data:
+  name: pl
+  path: /home/gouyuxin/DMDiff/data/crossdocked/crossdocked_v1.1_rmsd1.0_pocket10_bond
+  split: /home/gouyuxin/DMDiff/data/crossdocked/crossdocked_pocket10_pose_split_bond.pt
+  # ProLIF 离线 cache（与 bond LMDB 同 key）
+  interaction_lmdb: /home/gouyuxin/DMDiff/data/crossdocked/crossdocked_v1.1_rmsd1.0_pocket10_bond_prolif_interactions.lmdb
+  transform:
+    ligand_atom_mode: add_aromatic
+    random_rot: False
+
+# 若要尽量对齐 bond9，更干净的是：
+# model:
+#   interaction:
+#     enabled: false   # 关掉 head，而不只是系数 0
+#     writeback: true  # 写回原子特征
+
+model:
+  # --- ProLIF predict（h_pair → logits，稀疏 BCE）---
+  interaction:
+    enabled: true
+    mode: predict
+    writeback: false       # true=写回原子 h；false=只预测不写回
+    use_pair_probe: true
+    pair_probe_heads: 4
+    interaction_types: []   # empty → DEFAULT_PROLIF_INTERACTIONS
+    loss_interaction_weight: 10.0
+    cutoff: 6.0
+    top_k: 5
+    rbf_dim: 16
+    dropout: 0.0
+  pair_writeback: true      # 与 interaction.writeback 一致；后者优先
+
+  model_mean_type: C0
+  beta_schedule: sigmoid
+  beta_start: 1.e-7
+  beta_end: 2.e-3
+  v_beta_schedule: cosine
+  v_beta_s: 0.01
+  num_diffusion_timesteps: 1000
+  loss_v_weight: 100.
+  sample_time_method: symmetric
+
+  time_emb_dim: 0
+  time_emb_mode: simple
+  center_pos_mode: protein
+
+  bond_diffusion: True
+  bond_net_type: lin
+  bond_len_loss: True
+  bond_len_weight: 1.0
+  bond_angle_loss: True
+  bond_angle_weight: 0.0
+  count_pred_type: boundary
+  count_factor: 1
+  h_node_in_bond_net: True
+
+  node_indicator: True
+  model_type: uni_o2
+  num_blocks: 1
+  num_layers: 3
+  hidden_dim: 128
+  n_heads: 16
+  edge_feat_dim: 4
+  num_r_gaussian: 20
+  knn: 48
+  act_fn: relu
+  norm: True
+  cutoff_mode: knn
+  r_max: 10.
+  x2h_out_fc: False
+
+  # ---------- 相互作用旁路（挂点同 bond2） ----------
+  use_interaction_mp: true
+  use_pair_graph: true
+  use_atom_graph: true
+  use_atom_hypergraph: false
+  use_res_graph: false
+  use_res_hypergraph: false   # 残基级相互作用超图（对齐原版 ~4.97M）
+  interaction_stage_mode: serial
+  interaction_stage_mix_gate: false
+  interaction_readout: attn
+  interaction_readout_share: true
+  interaction_readout_protein_scale: 0.25
+  pair_update_protein: true
+
+  interaction_cutoff: 6.0
+  interaction_res_cutoff: 6.0
+  interaction_top_k: 5
+  interaction_rbf_dim: 16
+  interaction_num_angle_bin: 8
+  interaction_pp_num_layers: 2
+  interaction_hg_num_layers: 2
+  interaction_pp_backbone: gat
+  interaction_pp_include_pocket: true
+  drop_rate: 0.1
+  edge_h_dim: 32
+  residue_sag_ratio: 0.5
+  residue_knn_k: -1
+  residue_writeback: broadcast
+  condition_pool: mean
+
+  # ---------- pair 历史探针 ----------
+  use_pair_probe: true            # false：退回覆盖写 h_pair（无历史混合）
+  pair_probe_heads: 4             # learned query 头数；hidden_dim 必须能整除
+
+  diff:
+    num_timesteps: 1000
+    time_dim: 0
+    categorical_space: discrete
+    diff_pos:
+      beta_schedule: advance
+      scale_start: 0.9999
+      scale_end: 0.0001
+      width: 3
+    diff_atom:
+      init_prob: tomask
+      beta_schedule: advance
+      scale_start: 0.9999
+      scale_end: 0.0001
+      width: 3
+    diff_bond:
+      init_prob: absorb
+      beta_schedule: segment
+      time_segment: [600, 400]
+      segment_diff:
+        - scale_start: 0.9999
+          scale_end: 0.001
+          width: 3
+        - scale_start: 0.001
+          scale_end: 0.0001
+          width: 2
+
+train:
+  seed: 2021
+  batch_size: 2
+  num_workers: 0
+  n_acc_batch: 1
+  max_iters: 10000000
+  val_freq: 100
+  save_freq: 10000
+  pos_noise_std: 0.1
+  max_grad_norm: 8.0
+  interaction_enable_iter: 0
+  interaction_lr_scale: 1.0
+  optimizer:
+    type: adam
+    lr: 5.e-4
+    weight_decay: 0
+    beta1: 0.95
+    beta2: 0.999
+  scheduler:
+    type: plateau
+    factor: 0.95
+    patience: 15
+    min_lr: 1.e-6

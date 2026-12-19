@@ -1,0 +1,90 @@
+# =============================================================================
+# 预训练结合位点模型（与 12_04_08 成功跑法对齐；DDP 入口见下）
+# -----------------------------------------------------------------------------
+# 单卡：
+#   python scripts/train_site_votenet.py --config configs/training_site_votenet.yml
+# 多卡 DDP：
+#   python scripts/train_site_votenet_ddp.py --config configs/training_site_votenet.yml
+# 续训：
+#   python scripts/train_site_votenet_ddp.py --config configs/training_site_votenet.yml \
+#     --resume .../checkpoints/best.pt
+# =============================================================================
+
+data:
+  name: pl
+  path: /home/gouyuxin/DMDiff/data/crossdocked/crossdocked_v1.1_rmsd1.0_pocket10_bond
+  split: /home/gouyuxin/DMDiff/data/crossdocked/crossdocked_pocket10_pose_split_bond.pt
+  transform:
+    ligand_atom_mode: add_aromatic
+    random_rot: False
+  esp_dir: /home/gouyuxin/DMDiff/data/crossdocked/esp_grids_pocket10
+
+model:
+  hidden_dim: 128
+  n_heads: 16
+  num_r_gaussian: 20
+  knn: 48
+  act_fn: relu
+  norm: True
+  r_max: 10.
+  node_indicator: True
+  ew_net_type: r
+
+  pocket_encoder_layers: 2
+  pocket_encoder_knn: 32
+  use_residue_sag_pool: true
+  residue_sag_ratio: 0.5
+  residue_knn_k: -1
+
+  residue_vote_factor: 1
+  residue_vote_num_types: 4
+  residue_vote_cutoff: 4.0
+  residue_vote_offset_clamp: 12.0
+  vote_conf_temperature: 1.0
+
+  # 位点 MSE 为主；逐残基 vote 损失关掉（同 site_hier / 12_04_08）
+  loss_residue_vote_weight: 0.0
+  loss_residue_vote_type_weight: 0.0
+  loss_residue_vote_conf_weight: 0.0
+  loss_site_center_weight: 1.0
+
+  site_top_k: 3
+  site_nms_radius: 3.5
+  site_meanshift_iters: 2
+  site_meanshift_bandwidth: 2.0
+  site_gt_project_cavity: true
+
+  use_cavity_side_select: true
+  cavity_side_offset: 2.0
+  cavity_probe_offset: 2.5
+  cavity_plane_radius: 5.0
+  cavity_n_radial: 8
+  cavity_n_angular: 16
+  cavity_crowding_cutoff: 4.0
+  cavity_crowd_tie_eps: 0.25
+  use_esp_cavity_tiebreak: true
+
+  use_esp_residue_feat: true
+  esp_feat_dim: 16
+
+train:
+  seed: 2021
+  batch_size: 8   # 每卡 batch；总有效 batch ≈ 8 × GPU 数
+  num_workers: 0
+  max_iters: 200000
+  val_freq: 200
+  save_freq: 5000
+  train_report_iter: 50
+  pos_noise_std: 0.1
+  max_grad_norm: 8.0
+  optimizer:
+    type: adam
+    lr: 5.e-4
+    weight_decay: 0
+    beta1: 0.95
+    beta2: 0.999
+  scheduler:
+    type: plateau
+    factor: 0.95
+    patience: 15
+    min_lr: 1.e-6

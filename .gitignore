@@ -1,0 +1,34 @@
+# Byte-compiled / optimized
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Packaging
+dist/
+build/
+*.egg-info/
+
+# Logs / local runs
+*.log
+logs/
+logs_paflow/
+results/
+editppt-runs/
+
+# Checkpoints and large artifacts
+*.pt
+*.pth
+*.ckpt
+*.zip
+pretrained_models/
+
+# IDEs
+.idea/
+.vscode/
+*.iml
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
