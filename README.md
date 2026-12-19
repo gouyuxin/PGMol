@@ -1,8 +1,6 @@
 # PGMol
 
-Code: [https://github.com/gouyuxin/PGMol](https://github.com/gouyuxin/PGMol)
-
-Pocket-conditioned generation with **ModePAFlow** sampling.
+Pocket Geometry-aware Molecular Generation with Adaptive Spatial Guidance and Geometric Refinement
 
 | Path | Model |
 |------|--------|
